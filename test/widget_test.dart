@@ -113,6 +113,35 @@ void main() {
     await service.dispose();
   });
 
+  test('MqttPacketCodec đóng gói & tách gói PUBLISH lớn (SDP > 5 KB) kể cả khi bị chia mảnh TCP', () {
+    final largePayload = 'VC1|peerA123|msg55555|1/1|${'A' * 6500}';
+    final packet1 = MqttPacketCodec.encodePublish(
+      topic: 'hutech/vc/r/4KTHDP',
+      payloadText: largePayload,
+    );
+    final connAck = <int>[0x20, 0x02, 0x00, 0x00];
+    final subAck = <int>[0x90, 0x03, 0x00, 0x01, 0x00];
+
+    // Giả lập dòng byte nhận về bị cắt nửa chừng rồi ghép nối liên tiếp
+    final combined = <int>[...connAck, ...subAck, ...packet1];
+    final rxBuf = <int>[];
+
+    rxBuf.addAll(combined.sublist(0, 200));
+    final firstPass = MqttPacketCodec.extractPackets(rxBuf);
+    expect(firstPass.length, 2); // CONNACK + SUBACK
+    expect(firstPass[0].type, MqttPacketCodec.packetTypeConnAck);
+    expect(firstPass[0].connAckCode, 0);
+    expect(firstPass[1].type, MqttPacketCodec.packetTypeSubAck);
+
+    rxBuf.addAll(combined.sublist(200));
+    final secondPass = MqttPacketCodec.extractPackets(rxBuf);
+    expect(secondPass.length, 1);
+    expect(secondPass.first.type, MqttPacketCodec.packetTypePublish);
+    expect(secondPass.first.topic, 'hutech/vc/r/4KTHDP');
+    expect(secondPass.first.payload, largePayload);
+    expect(rxBuf, isEmpty);
+  });
+
   group('WebRTC Mesh gọi nhóm 2–6 người', () {
     test('Giới hạn tối đa 6 người và phân vai Offer chống xung đột trong phòng 4 người', () {
       expect(WebRtcCallService.maxGroupParticipants, 6);
