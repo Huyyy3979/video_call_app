@@ -218,17 +218,31 @@ class SignalingCodeCodec {
     return cleaned;
   }
 
-  /// Tạo đường dẫn mời gắn trong mã QR để Camera iPhone/Android quét vào thẳng phòng
-  static String buildInviteUrl(String roomCode) {
+  /// Kiểm tra xem host có phải máy cục bộ (localhost / IP nội bộ) hay không
+  static bool isLocalHost(String host) {
+    final h = host.trim().toLowerCase();
+    return h.isEmpty ||
+        h == 'localhost' ||
+        h == '127.0.0.1' ||
+        h == '::1' ||
+        h == '0.0.0.0' ||
+        h.endsWith('.local');
+  }
+
+  /// Tạo đường dẫn mời gắn trong mã QR để Camera iPhone/Android quét vào thẳng phòng.
+  /// Nếu đang chạy thử trên VS Code (`localhost`), tự động trỏ sang link web công khai (Netlify)
+  /// để điện thoại quét QR mở được ngay trên Safari/Chrome!
+  static String buildInviteUrl(String roomCode, {Uri? currentBase}) {
     final code = roomCode.trim().toUpperCase();
-    if (kIsWeb &&
-        (Uri.base.scheme == 'http' || Uri.base.scheme == 'https') &&
-        Uri.base.host.isNotEmpty) {
-      final cleanPath = Uri.base.path.isEmpty ? '/' : Uri.base.path;
+    final effectiveBase = currentBase ?? (kIsWeb ? Uri.base : null);
+    if (effectiveBase != null &&
+        (effectiveBase.scheme == 'http' || effectiveBase.scheme == 'https') &&
+        !isLocalHost(effectiveBase.host)) {
+      final cleanPath = effectiveBase.path.isEmpty ? '/' : effectiveBase.path;
       return Uri(
-        scheme: Uri.base.scheme,
-        host: Uri.base.host,
-        port: Uri.base.hasPort ? Uri.base.port : null,
+        scheme: effectiveBase.scheme,
+        host: effectiveBase.host,
+        port: effectiveBase.hasPort ? effectiveBase.port : null,
         path: cleanPath,
         queryParameters: {'room': code},
       ).toString();

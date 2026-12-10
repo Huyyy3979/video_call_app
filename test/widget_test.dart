@@ -32,6 +32,22 @@ void main() {
       );
       expect(SignalingCodeCodec.extractShortRoomCode('ABC'), isNull);
       expect(SignalingCodeCodec.extractShortRoomCode('ABCDEFG'), isNull);
+
+      // Khi chạy từ VS Code (localhost), mã QR phải tự dùng link HTTPS công khai (Netlify)
+      expect(
+        SignalingCodeCodec.buildInviteUrl(
+          'fsxaa6',
+          currentBase: Uri.parse('http://localhost:59803/'),
+        ),
+        'https://jade-dodol-4157bc.netlify.app/?room=FSXAA6',
+      );
+      expect(
+        SignalingCodeCodec.buildInviteUrl(
+          'fsxaa6',
+          currentBase: Uri.parse('https://custom-app.netlify.app/'),
+        ),
+        'https://custom-app.netlify.app/?room=FSXAA6',
+      );
     });
 
     test('TurnServerConfig tạo đúng iceServer entry và CallNetworkStats hiển thị chuẩn', () {
