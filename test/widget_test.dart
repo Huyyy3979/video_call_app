@@ -53,6 +53,7 @@ void main() {
     test('TurnServerConfig tạo đúng iceServer entry và CallNetworkStats hiển thị chuẩn', () {
       const emptyTurn = TurnServerConfig();
       expect(emptyTurn.hasCustomTurn, isFalse);
+      expect(emptyTurn.shareWithPeers, isFalse);
       expect(emptyTurn.toIceServerEntries(), isEmpty);
 
       const customTurn = TurnServerConfig(

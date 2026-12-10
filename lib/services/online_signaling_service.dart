@@ -25,19 +25,23 @@ class OnlineSignalingService {
   StreamSubscription<dynamic>? _wsSub;
   Timer? _fallbackPollTimer;
   String? _topic;
+  int? _lastEventTimeSec;
+  int _connectedAtMs = 0;
   bool _isDisposed = false;
 
   Stream<Map<String, dynamic>> get incomingMessages =>
       _incomingController.stream;
   String get clientId => _clientId;
 
-  /// Tham gia lắng nghe phòng theo mã 5–6 ký tự (tự đọc lại tin gần nhất trong 5 phút)
+  /// Tham gia lắng nghe phòng theo mã 5–6 ký tự (chỉ nhận tín hiệu mới, tránh phát lại tin cũ 5 phút)
   Future<void> connectRoom(String roomCode) async {
     await disconnect();
     _topic = SignalingCodeCodec.topicForRoom(roomCode);
+    _connectedAtMs = DateTime.now().millisecondsSinceEpoch;
+    _lastEventTimeSec = (_connectedAtMs ~/ 1000) - 10;
 
-    // 1. Mở WebSocket thời gian thực để nhận Offer/Answer ngay lập tức
-    final wsUri = Uri.parse('wss://$_baseHost/$_topic/ws?since=300s');
+    // 1. Mở WebSocket thời gian thực (chỉ lấy 10s gần nhất để tránh xung đột tin cũ & peer đã rời phòng)
+    final wsUri = Uri.parse('wss://$_baseHost/$_topic/ws?since=10s');
     try {
       _wsChannel = WebSocketChannel.connect(wsUri);
       _wsSub = _wsChannel!.stream.listen(
@@ -74,8 +78,12 @@ class OnlineSignalingService {
     final topic = _topic;
     if (_isDisposed || topic == null) return;
     try {
+      final sinceParam =
+          _lastEventTimeSec != null ? '$_lastEventTimeSec' : '15s';
       final resp = await http
-          .get(Uri.parse('https://$_baseHost/$topic/json?poll=1&since=300s'))
+          .get(
+            Uri.parse('https://$_baseHost/$topic/json?poll=1&since=$sinceParam'),
+          )
           .timeout(const Duration(seconds: 6));
       if (resp.statusCode == 200) {
         for (final line in resp.body.split('\n')) {
@@ -90,14 +98,18 @@ class OnlineSignalingService {
     }
   }
 
-  /// Gửi bản tin tín hiệu JSON tới phòng (tự động chia nhỏ nếu vượt quá 2.2 KB)
+  /// Gửi bản tin tín hiệu JSON tới phòng (tự động chia nhỏ nếu vượt quá 2.2 KB, có retry khi gặp HTTP 429)
   Future<void> publish(Map<String, dynamic> payload) async {
     final topic = _topic;
     if (topic == null) {
       throw StateError('Chưa kết nối phòng tín hiệu.');
     }
 
-    final encoded = base64Url.encode(utf8.encode(jsonEncode(payload)));
+    final enrichedPayload = <String, dynamic>{
+      ...payload,
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    };
+    final encoded = base64Url.encode(utf8.encode(jsonEncode(enrichedPayload)));
     final msgId = _randomId(8);
     final chunks = splitIntoChunks(encoded, _maxChunkSize);
     final postUri = Uri.parse('https://$_baseHost/$topic');
@@ -105,17 +117,29 @@ class OnlineSignalingService {
     for (var i = 0; i < chunks.length; i++) {
       final wireMessage =
           'VC1|$_clientId|$msgId|${i + 1}/${chunks.length}|${chunks[i]}';
-      final resp = await http
-          .post(
-            postUri,
-            headers: const {'Content-Type': 'text/plain; charset=utf-8'},
-            body: wireMessage,
-          )
-          .timeout(const Duration(seconds: 10));
 
-      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      http.Response? resp;
+      for (var attempt = 0; attempt < 3; attempt++) {
+        resp = await http
+            .post(
+              postUri,
+              headers: const {'Content-Type': 'text/plain; charset=utf-8'},
+              body: wireMessage,
+            )
+            .timeout(const Duration(seconds: 10));
+
+        if (resp.statusCode == 429 && attempt < 2) {
+          await Future<void>.delayed(
+            Duration(milliseconds: 600 * (attempt + 1)),
+          );
+          continue;
+        }
+        break;
+      }
+
+      if (resp == null || resp.statusCode < 200 || resp.statusCode >= 300) {
         throw Exception(
-          'Không thể gửi tín hiệu kết nối (HTTP ${resp.statusCode}).',
+          'Không thể gửi tín hiệu kết nối (HTTP ${resp?.statusCode ?? "unknown"}).',
         );
       }
     }
@@ -127,6 +151,18 @@ class OnlineSignalingService {
       final event = jsonDecode(jsonLine);
       if (event is! Map<String, dynamic>) return;
       if (event['event'] != 'message') return;
+
+      final eventTime = event['time'];
+      if (eventTime is int) {
+        if (_lastEventTimeSec == null || eventTime > _lastEventTimeSec!) {
+          _lastEventTimeSec = eventTime;
+        }
+        // Bỏ qua các tin nhắn cũ hơn thời điểm vào phòng quá 15 giây
+        if (_connectedAtMs > 0 && (eventTime * 1000) < (_connectedAtMs - 15000)) {
+          return;
+        }
+      }
+
       final text = event['message']?.toString();
       if (text == null || !text.startsWith('VC1|')) return;
 
@@ -208,6 +244,8 @@ class OnlineSignalingService {
     await _wsChannel?.sink.close();
     _wsChannel = null;
     _topic = null;
+    _lastEventTimeSec = null;
+    _connectedAtMs = 0;
     _chunkBuffers.clear();
     _chunkTotals.clear();
     _deliveredMessageIds.clear();

@@ -438,6 +438,7 @@ class _VideoCallScreenState extends State<VideoCallScreen> {
         );
       },
     ).whenComplete(() {
+      msgController.dispose();
       if (mounted) {
         setState(() {
           _chatOpen = false;
@@ -551,45 +552,55 @@ class _VideoCallScreenState extends State<VideoCallScreen> {
 
                 // 3. Khung Camera bản thân (PiP kéo thả) khi ở chế độ chờ hoặc 1–1
                 if (!isGroupGrid)
-                  Positioned(
-                    right: _pipRight,
-                    top: _pipTop,
-                    child: GestureDetector(
-                      onPanUpdate: (details) {
-                        setState(() {
-                          _pipRight = (_pipRight - details.delta.dx)
-                              .clamp(8.0, constraints.maxWidth - 122);
-                          _pipTop = (_pipTop + details.delta.dy)
-                              .clamp(64.0, constraints.maxHeight - 260);
-                        });
-                      },
-                      child: Container(
-                        width: 112,
-                        height: 156,
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF1A2238),
-                          borderRadius: BorderRadius.circular(16),
-                          border: Border.all(
-                            color: Colors.white.withValues(alpha: 0.65),
-                            width: 2,
-                          ),
-                          boxShadow: const [
-                            BoxShadow(
-                              color: Colors.black54,
-                              blurRadius: 12,
-                              offset: Offset(0, 6),
+                  Builder(
+                    builder: (context) {
+                      final maxRight =
+                          (constraints.maxWidth - 122).clamp(8.0, double.infinity);
+                      final maxTop =
+                          (constraints.maxHeight - 260).clamp(64.0, double.infinity);
+                      final safeRight = _pipRight.clamp(8.0, maxRight);
+                      final safeTop = _pipTop.clamp(64.0, maxTop);
+                      return Positioned(
+                        right: safeRight,
+                        top: safeTop,
+                        child: GestureDetector(
+                          onPanUpdate: (details) {
+                            setState(() {
+                              _pipRight = (safeRight - details.delta.dx)
+                                  .clamp(8.0, maxRight);
+                              _pipTop = (safeTop + details.delta.dy)
+                                  .clamp(64.0, maxTop);
+                            });
+                          },
+                          child: Container(
+                            width: 112,
+                            height: 156,
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF1A2238),
+                              borderRadius: BorderRadius.circular(16),
+                              border: Border.all(
+                                color: Colors.white.withValues(alpha: 0.65),
+                                width: 2,
+                              ),
+                              boxShadow: const [
+                                BoxShadow(
+                                  color: Colors.black54,
+                                  blurRadius: 12,
+                                  offset: Offset(0, 6),
+                                ),
+                              ],
                             ),
-                          ],
+                            clipBehavior: Clip.antiAlias,
+                            child: _buildParticipantTile(
+                              participants[0],
+                              borderRadius: 14,
+                              showOverlayLabel: false,
+                              compactAvatar: true,
+                            ),
+                          ),
                         ),
-                        clipBehavior: Clip.antiAlias,
-                        child: _buildParticipantTile(
-                          participants[0],
-                          borderRadius: 14,
-                          showOverlayLabel: false,
-                          compactAvatar: true,
-                        ),
-                      ),
-                    ),
+                      );
+                    },
                   ),
 
                 // 4. Thanh điều khiển phía dưới nổi (overlay)
@@ -1280,8 +1291,6 @@ class _VideoCallScreenState extends State<VideoCallScreen> {
     final isFailed = state == CallConnectionState.failed;
     final shortCode = _callService.shortRoomCode;
     final lanAddr = _callService.roomAddress;
-    final isOnlineMode =
-        widget.mode == CallMode.hostOnline || widget.mode == CallMode.joinOnline;
 
     return Container(
       decoration: const BoxDecoration(
@@ -1317,7 +1326,7 @@ class _VideoCallScreenState extends State<VideoCallScreen> {
               height: 1.4,
             ),
           ),
-          if (isFailed && isOnlineMode) ...[
+          if (isFailed) ...[
             const SizedBox(height: 14),
             FilledButton.icon(
               onPressed: _callService.reconnectCall,

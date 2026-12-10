@@ -67,6 +67,7 @@ class TurnServerConfig {
   final String credential;
   final String meteredApiUrl;
   final List<Map<String, dynamic>> extraIceServers;
+  final bool shareWithPeers;
 
   const TurnServerConfig({
     this.turnUrl = '',
@@ -74,6 +75,7 @@ class TurnServerConfig {
     this.credential = '',
     this.meteredApiUrl = '',
     this.extraIceServers = const [],
+    this.shareWithPeers = false,
   });
 
   bool get hasCustomTurn =>

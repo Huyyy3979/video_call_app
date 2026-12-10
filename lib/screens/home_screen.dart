@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:video_call_app/models/call_models.dart';
 import 'package:video_call_app/screens/video_call_screen.dart';
@@ -105,6 +106,7 @@ class _HomeScreenState extends State<HomeScreen> {
     var urlDraft = _turnConfig.turnUrl;
     var userDraft = _turnConfig.username;
     var passDraft = _turnConfig.credential;
+    var shareDraft = _turnConfig.shareWithPeers;
     var isLoadingApi = false;
     String? feedbackText;
 
@@ -177,6 +179,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                   _turnConfig = TurnServerConfig(
                                     meteredApiUrl: apiDraft.trim(),
                                     extraIceServers: servers,
+                                    shareWithPeers: shareDraft,
                                   );
                                 });
                                 if (dialogContext.mounted) {
@@ -247,6 +250,21 @@ class _HomeScreenState extends State<HomeScreen> {
                         isDense: true,
                       ),
                     ),
+                    const SizedBox(height: 8),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      title: const Text(
+                        'Chia sẻ TURN cho người cùng phòng',
+                        style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                      ),
+                      subtitle: const Text(
+                        'Tắt mặc định để bảo mật (tránh gửi mật khẩu TURN qua kênh signaling công khai).',
+                        style: TextStyle(fontSize: 11.5),
+                      ),
+                      value: shareDraft,
+                      onChanged: (v) => setModalState(() => shareDraft = v),
+                    ),
                     if (feedbackText != null) ...[
                       const SizedBox(height: 8),
                       Text(
@@ -297,6 +315,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         turnUrl: urlDraft.trim(),
                         username: userDraft.trim(),
                         credential: passDraft.trim(),
+                        shareWithPeers: shareDraft,
                       );
                     });
                     Navigator.pop(dialogContext);
@@ -631,75 +650,83 @@ class _HomeScreenState extends State<HomeScreen> {
 
             const SizedBox(height: 12),
 
-            // 2. Chế độ Thử 1 máy & Host LAN offline (Android)
-            Row(
-              children: [
-                Expanded(
-                  child: _quickActionCard(
-                    icon: Icons.videocam,
-                    color: Colors.orange.shade700,
-                    title: 'Thử gọi 1 máy',
-                    subtitle: 'Test Camera & UI ngay',
-                    onTap: () => _launchCall(CallMode.selfPreview),
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: _quickActionCard(
-                    icon: Icons.wifi_tethering,
-                    color: Colors.deepPurple,
-                    title: 'Host LAN (Android)',
-                    subtitle: 'Gọi offline qua IP',
-                    onTap: () => _launchCall(CallMode.hostLan),
-                  ),
-                ),
-              ],
-            ),
-
-            const SizedBox(height: 10),
-
-            // Ô phụ vào phòng LAN bằng IP
-            Card(
-              elevation: 1,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(14),
-              ),
-              child: ExpansionTile(
-                leading: const Icon(Icons.lan, color: Colors.deepPurple),
-                title: const Text(
-                  'Vào phòng LAN nội bộ bằng IP (Android)',
-                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
-                ),
-                childrenPadding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
+            // 2. Chế độ Thử 1 máy & Host LAN offline (chỉ hiện LAN trên Android/IO, ẩn trên Web)
+            if (kIsWeb)
+              _quickActionCard(
+                icon: Icons.videocam,
+                color: Colors.orange.shade700,
+                title: 'Thử gọi 1 máy',
+                subtitle: 'Test Camera, Micro & xem thử bố cục 1–4 người',
+                onTap: () => _launchCall(CallMode.selfPreview),
+              )
+            else ...[
+              Row(
                 children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: _lanRoomController,
-                          keyboardType: TextInputType.url,
-                          decoration: InputDecoration(
-                            labelText: 'Nhập IP phòng (vd: 192.168.1.10:8765)',
-                            isDense: true,
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      FilledButton(
-                        onPressed: () => _launchCall(
-                          CallMode.joinLan,
-                          targetInput: _lanRoomController.text,
-                        ),
-                        child: const Text('Vào'),
-                      ),
-                    ],
+                  Expanded(
+                    child: _quickActionCard(
+                      icon: Icons.videocam,
+                      color: Colors.orange.shade700,
+                      title: 'Thử gọi 1 máy',
+                      subtitle: 'Test Camera & UI ngay',
+                      onTap: () => _launchCall(CallMode.selfPreview),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: _quickActionCard(
+                      icon: Icons.wifi_tethering,
+                      color: Colors.deepPurple,
+                      title: 'Host LAN (Android)',
+                      subtitle: 'Gọi offline qua IP',
+                      onTap: () => _launchCall(CallMode.hostLan),
+                    ),
                   ),
                 ],
               ),
-            ),
+              const SizedBox(height: 10),
+              // Ô phụ vào phòng LAN bằng IP
+              Card(
+                elevation: 1,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: ExpansionTile(
+                  leading: const Icon(Icons.lan, color: Colors.deepPurple),
+                  title: const Text(
+                    'Vào phòng LAN nội bộ bằng IP (Android)',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                  ),
+                  childrenPadding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: _lanRoomController,
+                            keyboardType: TextInputType.url,
+                            decoration: InputDecoration(
+                              labelText: 'Nhập IP phòng (vd: 192.168.1.10:8765)',
+                              isDense: true,
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        FilledButton(
+                          onPressed: () => _launchCall(
+                            CallMode.joinLan,
+                            targetInput: _lanRoomController.text,
+                          ),
+                          child: const Text('Vào'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
 
             const SizedBox(height: 16),
 
