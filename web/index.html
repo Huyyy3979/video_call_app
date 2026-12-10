@@ -56,9 +56,57 @@
       pointer-events: none !important;
       overflow: hidden !important;
     }
+
+    /* Chặn iPhone/Safari tự bật trình phát toàn màn hình (AVPlayer) đè lên giao diện cuộc gọi */
+    video {
+      pointer-events: none !important;
+      -webkit-touch-callout: none !important;
+      -webkit-user-select: none !important;
+      user-select: none !important;
+    }
+    video::-webkit-media-controls,
+    video::-webkit-media-controls-enclosure,
+    video::-webkit-media-controls-panel,
+    video::-webkit-media-controls-start-playback-button {
+      display: none !important;
+      -webkit-appearance: none !important;
+      opacity: 0 !important;
+    }
   </style>
   <script>
     (function () {
+      // Gắn playsinline + webkit-playsinline NGAY khi flutter_webrtc tạo thẻ <video>
+      // để iOS Safari luôn phát video inline trong khung gọi, không bao giờ bật trình phát toàn màn hình
+      const origCreateElement = document.createElement.bind(document);
+      document.createElement = function (tagName, options) {
+        const el = origCreateElement(tagName, options);
+        if (typeof tagName === 'string' && tagName.toLowerCase() === 'video') {
+          el.playsInline = true;
+          el.muted = true;
+          el.controls = false;
+          el.autoplay = true;
+          el.setAttribute('playsinline', '');
+          el.setAttribute('webkit-playsinline', '');
+          el.setAttribute('x5-playsinline', 'true');
+          el.setAttribute('x5-video-player-type', 'h5');
+          el.setAttribute('disablepictureinpicture', '');
+          el.style.pointerEvents = 'none';
+          try {
+            el.webkitEnterFullscreen = function () {};
+            el.webkitEnterFullScreen = function () {};
+            el.requestFullscreen = function () { return Promise.resolve(); };
+          } catch (_) {}
+          el.addEventListener('webkitbeginfullscreen', function () {
+            try {
+              if (typeof el.webkitExitFullscreen === 'function') {
+                el.webkitExitFullscreen();
+              }
+            } catch (_) {}
+          });
+        }
+        return el;
+      };
+
       let localTextureId = null;
       let speakerEnabled = true;
       let audioCtx = null;
