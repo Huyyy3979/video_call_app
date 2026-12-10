@@ -25,6 +25,8 @@ class _HomeScreenState extends State<HomeScreen> {
   TurnServerConfig _turnConfig = const TurnServerConfig();
   String? _invitedRoomFromQr;
 
+  static const String _turnStorageKey = 'hutech_vc_turn_config_v1';
+
   @override
   void initState() {
     super.initState();
@@ -32,6 +34,40 @@ class _HomeScreenState extends State<HomeScreen> {
     if (urlRoom != null) {
       _invitedRoomFromQr = urlRoom;
       _shortCodeController.text = urlRoom;
+    }
+    _restoreSavedTurnConfig();
+  }
+
+  void _saveTurnConfig(TurnServerConfig config) {
+    setState(() => _turnConfig = config);
+    WebAudioHelper.saveStorage(
+      _turnStorageKey,
+      config.hasCustomTurn ? config.toJsonString() : '',
+    );
+  }
+
+  Future<void> _restoreSavedTurnConfig() async {
+    final saved = TurnServerConfig.fromJsonString(
+      WebAudioHelper.loadStorage(_turnStorageKey),
+    );
+    if (!saved.hasCustomTurn) return;
+    if (mounted) {
+      setState(() => _turnConfig = saved);
+    }
+    // Nếu có lưu link API Metered.ca, âm thầm làm mới credentials để không bao giờ hết hạn
+    if (saved.meteredApiUrl.trim().isNotEmpty) {
+      try {
+        final fresh = await TurnServerConfig.fetchFromApiUrl(
+          saved.meteredApiUrl,
+        );
+        if (!mounted) return;
+        _saveTurnConfig(
+          TurnServerConfig(
+            meteredApiUrl: saved.meteredApiUrl.trim(),
+            extraIceServers: fresh,
+          ),
+        );
+      } catch (_) {}
     }
   }
 
@@ -173,12 +209,12 @@ class _HomeScreenState extends State<HomeScreen> {
                                       apiDraft,
                                     );
                                 if (!mounted) return;
-                                setState(() {
-                                  _turnConfig = TurnServerConfig(
+                                _saveTurnConfig(
+                                  TurnServerConfig(
                                     meteredApiUrl: apiDraft.trim(),
                                     extraIceServers: servers,
-                                  );
-                                });
+                                  ),
+                                );
                                 if (dialogContext.mounted) {
                                   Navigator.pop(dialogContext);
                                 }
@@ -264,7 +300,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 if (_turnConfig.hasCustomTurn)
                   TextButton(
                     onPressed: () {
-                      setState(() => _turnConfig = const TurnServerConfig());
+                      _saveTurnConfig(const TurnServerConfig());
                       Navigator.pop(dialogContext);
                       ScaffoldMessenger.of(this.context).showSnackBar(
                         const SnackBar(
@@ -292,13 +328,13 @@ class _HomeScreenState extends State<HomeScreen> {
                       });
                       return;
                     }
-                    setState(() {
-                      _turnConfig = TurnServerConfig(
+                    _saveTurnConfig(
+                      TurnServerConfig(
                         turnUrl: urlDraft.trim(),
                         username: userDraft.trim(),
                         credential: passDraft.trim(),
-                      );
-                    });
+                      ),
+                    );
                     Navigator.pop(dialogContext);
                     ScaffoldMessenger.of(this.context).showSnackBar(
                       const SnackBar(

@@ -239,6 +239,22 @@
         setLocalTextureId: setLocalTextureId,
         unlockAndPlay: unlockAndPlay,
         hasBlockedRemoteAudio: hasBlockedRemoteAudio,
+        saveStorage: function (key, value) {
+          try {
+            if (value === null || value === undefined || value === '') {
+              window.localStorage.removeItem(key);
+            } else {
+              window.localStorage.setItem(key, value);
+            }
+          } catch (_) {}
+        },
+        loadStorage: function (key) {
+          try {
+            return window.localStorage.getItem(key) || '';
+          } catch (_) {
+            return '';
+          }
+        },
       };
     })();
   </script>

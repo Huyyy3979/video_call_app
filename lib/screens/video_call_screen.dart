@@ -838,7 +838,9 @@ class _VideoCallScreenState extends State<VideoCallScreen> {
                             ? (participant.isCameraEnabled
                                 ? 'Đang tải hình...'
                                 : 'Camera đang tắt')
-                            : 'Đang kết nối...',
+                            : (_callService.needsTurnWarning
+                                ? 'Mạng chặn P2P (cần TURN)'
+                                : 'Đang kết nối video...'),
                         style: const TextStyle(
                           color: Colors.white70,
                           fontSize: 12.5,
@@ -1160,6 +1162,49 @@ class _VideoCallScreenState extends State<VideoCallScreen> {
                   ),
                 ],
               ],
+            ),
+          ],
+          if (_callService.needsTurnWarning) ...[
+            const SizedBox(height: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: Colors.amber.shade900.withValues(alpha: 0.9),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: Colors.amberAccent.withValues(alpha: 0.6)),
+              ),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.wifi_tethering_error,
+                    color: Colors.amberAccent,
+                    size: 18,
+                  ),
+                  const SizedBox(width: 8),
+                  const Expanded(
+                    child: Text(
+                      'Mạng 4G / Wi-Fi khác đang chặn P2P trực tiếp. Hãy bật TURN miễn phí (nút TURN ở màn hình chính — chỉ cần 1 bên cài).',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 12,
+                        height: 1.3,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: _callService.reconnectCall,
+                    style: TextButton.styleFrom(
+                      foregroundColor: Colors.amberAccent,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      minimumSize: Size.zero,
+                    ),
+                    child: const Text(
+                      'Thử lại',
+                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
+                    ),
+                  ),
+                ],
+              ),
             ),
           ],
           if (_callService.audioBlockedByBrowser) ...[

@@ -99,6 +99,40 @@ class TurnServerConfig {
     return list;
   }
 
+  String toJsonString() => jsonEncode({
+        'turnUrl': turnUrl,
+        'username': username,
+        'credential': credential,
+        'meteredApiUrl': meteredApiUrl,
+        'extraIceServers': extraIceServers,
+      });
+
+  static TurnServerConfig fromJsonString(String raw) {
+    if (raw.trim().isEmpty) return const TurnServerConfig();
+    try {
+      final map = jsonDecode(raw);
+      if (map is! Map<String, dynamic>) return const TurnServerConfig();
+      final extras = <Map<String, dynamic>>[];
+      final rawExtras = map['extraIceServers'];
+      if (rawExtras is List) {
+        for (final item in rawExtras) {
+          if (item is Map) {
+            extras.add(Map<String, dynamic>.from(item));
+          }
+        }
+      }
+      return TurnServerConfig(
+        turnUrl: map['turnUrl']?.toString() ?? '',
+        username: map['username']?.toString() ?? '',
+        credential: map['credential']?.toString() ?? '',
+        meteredApiUrl: map['meteredApiUrl']?.toString() ?? '',
+        extraIceServers: extras,
+      );
+    } catch (_) {
+      return const TurnServerConfig();
+    }
+  }
+
   /// Tải danh sách STUN/TURN từ API miễn phí của Metered.ca (hoặc endpoint trả mảng iceServers JSON)
   static Future<List<Map<String, dynamic>>> fetchFromApiUrl(String url) async {
     final uri = Uri.tryParse(url.trim());

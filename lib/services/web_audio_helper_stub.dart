@@ -7,4 +7,8 @@ class WebAudioHelper {
   }) async => true;
 
   static bool hasBlockedRemoteAudio() => false;
+
+  static void saveStorage(String key, String value) {}
+
+  static String loadStorage(String key) => '';
 }

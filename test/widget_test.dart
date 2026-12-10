@@ -67,6 +67,14 @@ void main() {
         'turn:global.relay.metered.ca:80',
       );
 
+      final restored = TurnServerConfig.fromJsonString(
+        customTurn.toJsonString(),
+      );
+      expect(restored.hasCustomTurn, isTrue);
+      expect(restored.turnUrl, customTurn.turnUrl);
+      expect(restored.username, customTurn.username);
+      expect(restored.credential, customTurn.credential);
+
       const stats = CallNetworkStats(
         routeLabel: 'P2P Trực tiếp',
         rttMs: 22,
