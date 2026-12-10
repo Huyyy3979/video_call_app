@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:video_call_app/models/call_models.dart';
 import 'package:video_call_app/screens/video_call_screen.dart';
+import 'package:video_call_app/services/web_audio_helper.dart';
 
 /// Màn hình chính Video Call:
 /// - Gọi khác mạng / cùng mạng qua Internet bằng mã phòng 6 ký tự + Mã QR
@@ -43,6 +44,9 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _launchCall(CallMode mode, {String? targetInput}) async {
+    // Mở khóa phần cứng loa trên Safari iPhone ngay trong thao tác bấm vào phòng
+    WebAudioHelper.unlockAndPlayRemoteAudio(speakerEnabled: true);
+
     final name = _nameController.text.trim().isEmpty
         ? 'Người dùng'
         : _nameController.text.trim();

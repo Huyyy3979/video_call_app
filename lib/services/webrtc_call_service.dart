@@ -8,6 +8,7 @@ import 'package:video_call_app/models/call_models.dart';
 import 'package:video_call_app/services/lan_guest_socket.dart';
 import 'package:video_call_app/services/lan_signaling_server.dart';
 import 'package:video_call_app/services/online_signaling_service.dart';
+import 'package:video_call_app/services/web_audio_helper.dart';
 
 /// Đại diện cho 1 thành viên từ xa trong phòng gọi nhóm WebRTC Mesh
 class RemotePeerSession {
@@ -117,6 +118,8 @@ class WebRtcCallService extends ChangeNotifier {
   bool _isCameraEnabled = true;
   bool _isSpeakerOn = true;
   bool _isFrontCamera = true;
+  bool _audioBlockedByBrowser = false;
+  bool _micTrackEnded = false;
   bool _isDisposed = false;
   CallMode _mode = CallMode.selfPreview;
 
@@ -140,6 +143,7 @@ class WebRtcCallService extends ChangeNotifier {
   bool get isCameraEnabled => _isCameraEnabled;
   bool get isSpeakerOn => _isSpeakerOn;
   bool get isFrontCamera => _isFrontCamera;
+  bool get audioBlockedByBrowser => _audioBlockedByBrowser;
   int get previewParticipantCount => _previewParticipantCount;
   List<ChatMessage> get messages => List.unmodifiable(_messages);
 
@@ -268,6 +272,10 @@ class WebRtcCallService extends ChangeNotifier {
 
     try {
       await localRenderer.initialize();
+      WebAudioHelper.registerLocalTextureId(localRenderer.textureId);
+      await WebAudioHelper.unlockAndPlayRemoteAudio(
+        speakerEnabled: _isSpeakerOn,
+      );
 
       // 1. Xin quyền Camera & Micro trên Android/iOS (trên Web trình duyệt tự hỏi)
       if (!kIsWeb &&
@@ -373,6 +381,8 @@ class WebRtcCallService extends ChangeNotifier {
     }
 
     localRenderer.srcObject = _localStream;
+    localRenderer.muted = true;
+    _bindLocalAudioTrackEvents();
 
     if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
       try {
@@ -485,8 +495,13 @@ class WebRtcCallService extends ChangeNotifier {
         session.remoteStream = stream;
         await stream.addTrack(event.track);
       }
+      if (event.track.kind == 'audio') {
+        event.track.enabled = true;
+      }
       session.renderer.srcObject = session.remoteStream;
+      session.renderer.muted = !_isSpeakerOn;
       session.isConnected = true;
+      await ensureRemoteAudioPlaying();
       _syncGroupConnectionState();
     };
 
@@ -949,6 +964,10 @@ class WebRtcCallService extends ChangeNotifier {
       }
 
       if (_isDisposed) return;
+      _audioBlockedByBrowser = kIsWeb &&
+          _isSpeakerOn &&
+          _peers.isNotEmpty &&
+          WebAudioHelper.hasBlockedRemoteAudio();
       _networkStats = CallNetworkStats(
         routeLabel: isRelay ? 'TURN Chuyển tiếp' : 'P2P Trực tiếp',
         rttMs: rttMs,
@@ -1129,11 +1148,103 @@ class WebRtcCallService extends ChangeNotifier {
     }
   }
 
-  void toggleMic() {
-    _isMicEnabled = !_isMicEnabled;
+  void _bindLocalAudioTrackEvents() {
+    _micTrackEnded = false;
     final audioTracks = _localStream?.getAudioTracks() ?? [];
     for (final track in audioTracks) {
-      track.enabled = _isMicEnabled;
+      track.onEnded = () {
+        _micTrackEnded = true;
+        if (!_isDisposed && _isMicEnabled) {
+          _recoverMicrophoneTrack();
+        }
+      };
+    }
+  }
+
+  /// Tự lấy lại quyền Micro nếu ứng dụng khác (như Zalo) vừa chiếm/ngắt track micro
+  Future<void> _recoverMicrophoneTrack() async {
+    if (_isDisposed) return;
+    try {
+      final freshStream = await navigator.mediaDevices.getUserMedia({
+        'audio': {
+          'echoCancellation': true,
+          'noiseSuppression': true,
+          'autoGainControl': true,
+        },
+        'video': false,
+      });
+      final newAudioTracks = freshStream.getAudioTracks();
+      if (newAudioTracks.isEmpty) return;
+
+      final newTrack = newAudioTracks.first;
+      newTrack.enabled = _isMicEnabled;
+
+      if (_localStream != null) {
+        for (final oldTrack in List<MediaStreamTrack>.from(
+          _localStream!.getAudioTracks(),
+        )) {
+          await _localStream!.removeTrack(oldTrack);
+          await oldTrack.stop();
+        }
+        await _localStream!.addTrack(newTrack);
+      } else {
+        _localStream = freshStream;
+      }
+
+      for (final peer in _peers.values) {
+        final pc = peer.peerConnection;
+        if (pc == null) continue;
+        final senders = await pc.getSenders();
+        for (final sender in senders) {
+          if (sender.track?.kind == 'audio') {
+            await sender.replaceTrack(newTrack);
+          }
+        }
+      }
+      _bindLocalAudioTrackEvents();
+      _safeNotify();
+    } catch (e) {
+      debugPrint('Recover microphone error: $e');
+    }
+  }
+
+  /// Mở khóa & kích hoạt phát âm thanh loa cho mọi thành viên trên Safari iPhone / trình duyệt di động
+  Future<bool> ensureRemoteAudioPlaying() async {
+    if (_isDisposed) return true;
+    WebAudioHelper.registerLocalTextureId(localRenderer.textureId);
+    for (final peer in _peers.values) {
+      if (!peer.isDisposed) {
+        peer.renderer.muted = !_isSpeakerOn;
+      }
+    }
+    if (!kIsWeb) {
+      if (_audioBlockedByBrowser) {
+        _audioBlockedByBrowser = false;
+        _safeNotify();
+      }
+      return true;
+    }
+
+    final playing = await WebAudioHelper.unlockAndPlayRemoteAudio(
+      speakerEnabled: _isSpeakerOn,
+    );
+    final blocked = _isSpeakerOn && _peers.isNotEmpty && !playing;
+    if (blocked != _audioBlockedByBrowser) {
+      _audioBlockedByBrowser = blocked;
+      _safeNotify();
+    }
+    return playing;
+  }
+
+  Future<void> toggleMic() async {
+    _isMicEnabled = !_isMicEnabled;
+    final audioTracks = _localStream?.getAudioTracks() ?? [];
+    if (_isMicEnabled && (_micTrackEnded || audioTracks.isEmpty)) {
+      await _recoverMicrophoneTrack();
+    } else {
+      for (final track in audioTracks) {
+        track.enabled = _isMicEnabled;
+      }
     }
     _broadcastMediaState();
     _safeNotify();
@@ -1163,12 +1274,19 @@ class WebRtcCallService extends ChangeNotifier {
 
   Future<void> toggleSpeaker() async {
     _isSpeakerOn = !_isSpeakerOn;
+    for (final peer in _peers.values) {
+      if (!peer.isDisposed) {
+        peer.renderer.muted = !_isSpeakerOn;
+      }
+    }
     if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
       try {
         await Helper.setSpeakerphoneOn(_isSpeakerOn);
       } catch (e) {
         debugPrint('Toggle speaker error: $e');
       }
+    } else if (kIsWeb) {
+      await ensureRemoteAudioPlaying();
     }
     _safeNotify();
   }

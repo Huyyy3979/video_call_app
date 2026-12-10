@@ -41,8 +41,207 @@
   <!-- Favicon -->
   <link rel="icon" type="image/png" href="favicon.png"/>
 
-  <title>video_call_app</title>
+  <title>Ứng Dụng Video Call</title>
   <link rel="manifest" href="manifest.json">
+  <style>
+    /* Safari trên iPhone chặn/tắt tiếng thẻ <audio> bên trong display:none của flutter_webrtc */
+    #html_webrtc_audio_manager_list {
+      display: block !important;
+      position: fixed !important;
+      left: -9999px !important;
+      top: 0 !important;
+      width: 1px !important;
+      height: 1px !important;
+      opacity: 0.001 !important;
+      pointer-events: none !important;
+      overflow: hidden !important;
+    }
+  </style>
+  <script>
+    (function () {
+      let localTextureId = null;
+      let speakerEnabled = true;
+      let audioCtx = null;
+      let needsUserTap = false;
+
+      function getLocalAudioId() {
+        return localTextureId !== null ? ('audio_RTCVideoRenderer-' + localTextureId) : null;
+      }
+
+      function isLocalAudio(el) {
+        const localId = getLocalAudioId();
+        if (localId) return el.id === localId;
+        return el.muted === true;
+      }
+
+      function resumeAudioContext() {
+        try {
+          const Ctx = window.AudioContext || window.webkitAudioContext;
+          if (!Ctx) return;
+          if (!audioCtx) {
+            audioCtx = new Ctx();
+          }
+          if (audioCtx.state === 'suspended') {
+            audioCtx.resume().catch(function () {});
+          }
+          // Phát 1 mẫu im lặng giúp iOS Safari mở khóa phần cứng loa ngay trong thao tác chạm
+          const buf = audioCtx.createBuffer(1, 1, 22050);
+          const src = audioCtx.createBufferSource();
+          src.buffer = buf;
+          src.connect(audioCtx.destination);
+          if (src.start) src.start(0);
+        } catch (_) {}
+      }
+
+      function configureAudioElement(el) {
+        if (!el || el.tagName !== 'AUDIO') return;
+        el.autoplay = true;
+        el.playsInline = true;
+        el.setAttribute('playsinline', 'true');
+        el.setAttribute('webkit-playsinline', 'true');
+        el.volume = 1.0;
+
+        if (isLocalAudio(el)) {
+          el.muted = true;
+          return;
+        }
+        el.muted = !speakerEnabled;
+
+        if (!el.dataset.vcHooked) {
+          el.dataset.vcHooked = '1';
+          el.addEventListener('loadedmetadata', function () {
+            tryPlayElement(el);
+          });
+          el.addEventListener('canplay', function () {
+            tryPlayElement(el);
+          });
+        }
+      }
+
+      function tryPlayElement(el) {
+        if (!el || isLocalAudio(el) || !el.srcObject) {
+          return Promise.resolve(true);
+        }
+        el.muted = !speakerEnabled;
+        el.volume = 1.0;
+        if (!speakerEnabled) {
+          return Promise.resolve(true);
+        }
+        try {
+          const p = el.play();
+          if (p && typeof p.then === 'function') {
+            return p.then(function () {
+              return true;
+            }).catch(function () {
+              return false;
+            });
+          }
+          return Promise.resolve(!el.paused);
+        } catch (_) {
+          return Promise.resolve(false);
+        }
+      }
+
+      function getAllAudioElements() {
+        const container = document.getElementById('html_webrtc_audio_manager_list');
+        if (container) {
+          container.style.setProperty('display', 'block', 'important');
+        }
+        return Array.prototype.slice.call(
+          document.querySelectorAll('#html_webrtc_audio_manager_list audio')
+        );
+      }
+
+      function resumePausedVideos() {
+        const videos = document.querySelectorAll('video');
+        for (let i = 0; i < videos.length; i++) {
+          const v = videos[i];
+          v.playsInline = true;
+          v.setAttribute('playsinline', 'true');
+          v.setAttribute('webkit-playsinline', 'true');
+          if (v.srcObject && v.paused) {
+            try {
+              const p = v.play();
+              if (p && typeof p.catch === 'function') p.catch(function () {});
+            } catch (_) {}
+          }
+        }
+      }
+
+      function unlockAndPlay(isSpeakerOn) {
+        if (typeof isSpeakerOn === 'boolean') {
+          speakerEnabled = isSpeakerOn;
+        }
+        resumeAudioContext();
+        resumePausedVideos();
+        const audios = getAllAudioElements();
+        const promises = audios.map(function (el) {
+          configureAudioElement(el);
+          return tryPlayElement(el);
+        });
+        return Promise.all(promises).then(function (results) {
+          const anyBlocked = results.some(function (ok) { return ok === false; });
+          needsUserTap = speakerEnabled && anyBlocked;
+          return !needsUserTap;
+        });
+      }
+
+      function hasBlockedRemoteAudio() {
+        if (!speakerEnabled) return false;
+        const audios = getAllAudioElements();
+        for (let i = 0; i < audios.length; i++) {
+          const el = audios[i];
+          if (!isLocalAudio(el) && el.srcObject && el.paused) {
+            return true;
+          }
+        }
+        return needsUserTap;
+      }
+
+      function setLocalTextureId(id) {
+        localTextureId = (id === null || id === undefined) ? null : id;
+        const audios = getAllAudioElements();
+        audios.forEach(configureAudioElement);
+      }
+
+      const observer = new MutationObserver(function () {
+        const audios = getAllAudioElements();
+        audios.forEach(function (el) {
+          configureAudioElement(el);
+          if (!isLocalAudio(el) && el.srcObject && el.paused && speakerEnabled) {
+            tryPlayElement(el).then(function (ok) {
+              if (!ok) needsUserTap = true;
+            });
+          }
+        });
+      });
+
+      function attachObserver() {
+        if (document.body) {
+          observer.observe(document.body, { childList: true, subtree: true });
+        }
+      }
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', attachObserver);
+      } else {
+        attachObserver();
+      }
+
+      ['touchstart', 'touchend', 'pointerdown', 'click'].forEach(function (evt) {
+        window.addEventListener(evt, function () {
+          if (speakerEnabled) {
+            unlockAndPlay(speakerEnabled);
+          }
+        }, { capture: true, passive: true });
+      });
+
+      window.__vcAudio = {
+        setLocalTextureId: setLocalTextureId,
+        unlockAndPlay: unlockAndPlay,
+        hasBlockedRemoteAudio: hasBlockedRemoteAudio,
+      };
+    })();
+  </script>
 </head>
 <body>
   <!--

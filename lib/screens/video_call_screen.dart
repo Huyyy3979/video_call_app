@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:material_ui/material_ui.dart';
@@ -464,7 +465,14 @@ class _VideoCallScreenState extends State<VideoCallScreen> {
       },
       child: Scaffold(
         backgroundColor: const Color(0xFF121212),
-        body: LayoutBuilder(
+        body: Listener(
+          behavior: HitTestBehavior.translucent,
+          onPointerDown: (_) {
+            if (kIsWeb && _callService.isSpeakerOn) {
+              _callService.ensureRemoteAudioPlaying();
+            }
+          },
+          child: LayoutBuilder(
           builder: (context, constraints) {
             final isLandscape = constraints.maxWidth >= constraints.maxHeight;
             final aspectRatio = constraints.maxWidth /
@@ -596,6 +604,7 @@ class _VideoCallScreenState extends State<VideoCallScreen> {
               ],
             );
           },
+        ),
         ),
       ),
     );
@@ -1153,6 +1162,39 @@ class _VideoCallScreenState extends State<VideoCallScreen> {
               ],
             ),
           ],
+          if (_callService.audioBlockedByBrowser) ...[
+            const SizedBox(height: 8),
+            Center(
+              child: FilledButton.icon(
+                onPressed: () async {
+                  final ok = await _callService.ensureRemoteAudioPlaying();
+                  if (!mounted) return;
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text(
+                        ok
+                            ? 'Đã bật âm thanh loa thành công!'
+                            : 'Hãy kiểm tra nút gạt im lặng trên điện thoại và chạm lại nút này.',
+                      ),
+                    ),
+                  );
+                },
+                icon: const Icon(Icons.volume_up, size: 18),
+                label: const Text(
+                  'Chạm để bật âm thanh loa',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                ),
+                style: FilledButton.styleFrom(
+                  backgroundColor: Colors.orange.shade700,
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 8,
+                  ),
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -1196,8 +1238,12 @@ class _VideoCallScreenState extends State<VideoCallScreen> {
             onTap: _callService.switchCamera,
           ),
           _controlButton(
-            icon: _callService.isSpeakerOn ? Icons.volume_up : Icons.hearing,
-            label: _callService.isSpeakerOn ? 'Loa ngoài' : 'Loa trong',
+            icon: _callService.isSpeakerOn
+                ? Icons.volume_up
+                : (kIsWeb ? Icons.volume_off : Icons.hearing),
+            label: _callService.isSpeakerOn
+                ? 'Loa ngoài'
+                : (kIsWeb ? 'Đã tắt loa' : 'Loa trong'),
             active: _callService.isSpeakerOn,
             onTap: _callService.toggleSpeaker,
           ),
