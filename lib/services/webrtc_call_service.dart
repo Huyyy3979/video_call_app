@@ -22,6 +22,9 @@ class RemotePeerSession {
   final List<RTCIceCandidate> pendingIceCandidates = [];
   final List<Map<String, dynamic>> outgoingIceQueue = [];
   Timer? iceBatchTimer;
+  Timer? connectWatchdog;
+  int autoRetryCount = 0;
+  DateTime? lastOfferSentAt;
   bool localDescriptionPublished = false;
   bool remoteDescriptionSet = false;
   bool isConnected = false;
@@ -41,6 +44,8 @@ class RemotePeerSession {
     isDisposed = true;
     iceBatchTimer?.cancel();
     iceBatchTimer = null;
+    connectWatchdog?.cancel();
+    connectWatchdog = null;
     outgoingIceQueue.clear();
     pendingIceCandidates.clear();
     await dataChannel?.close();
@@ -103,7 +108,9 @@ class WebRtcCallService extends ChangeNotifier {
   StreamSubscription<void>? _guestCloseSub;
 
   Timer? _statsTimer;
-  Timer? _announceRefreshTimer;
+  final List<Timer> _announceRefreshTimers = [];
+  final List<Map<String, dynamic>> _pendingEarlySignals = [];
+  bool _localMediaReady = false;
   final List<ChatMessage> _messages = [];
 
   CallConnectionState _connectionState = CallConnectionState.initializing;
@@ -142,7 +149,9 @@ class WebRtcCallService extends ChangeNotifier {
   CallNetworkStats? get networkStats => _networkStats;
   VideoQualityPreset get qualityPreset => _qualityPreset;
   bool get hasTurnConfigured =>
-      _turnConfig.hasCustomTurn || _sessionExtraIceServers.isNotEmpty;
+      _turnConfig.hasCustomTurn ||
+      _sessionExtraIceServers.isNotEmpty ||
+      TurnServerConfig.defaultTurnServers.isNotEmpty;
   bool get isMicEnabled => _isMicEnabled;
   bool get isCameraEnabled => _isCameraEnabled;
   bool get isSpeakerOn => _isSpeakerOn;
@@ -157,7 +166,7 @@ class WebRtcCallService extends ChangeNotifier {
     return _peers.values.any(
       (p) =>
           p.iceFailed ||
-          (!p.isConnected && now.difference(p.createdAt).inSeconds >= 8),
+          (!p.isConnected && now.difference(p.createdAt).inSeconds >= 5),
     );
   }
   int get previewParticipantCount => _previewParticipantCount;
@@ -252,24 +261,35 @@ class WebRtcCallService extends ChangeNotifier {
     _safeNotify();
   }
 
+  // Chỉ giữ 2 STUN phản hồi nhanh nhất (bỏ STUN cổng 80 vì hay bị Wi-Fi trường học / proxy chặn gây timeout)
   static const List<Map<String, dynamic>> _defaultStunServers = [
     {'urls': 'stun:stun.l.google.com:19302'},
-    {'urls': 'stun:stun1.l.google.com:19302'},
-    {'urls': 'stun:stun2.l.google.com:19302'},
     {'urls': 'stun:stun.cloudflare.com:3478'},
-    {'urls': 'stun:stun.relay.metered.ca:80'},
   ];
 
-  Map<String, dynamic> _buildRtcConfig() {
-    final iceServers = <Map<String, dynamic>>[
-      ..._defaultStunServers,
+  List<Map<String, dynamic>> _effectiveTurnEntries() {
+    final custom = <Map<String, dynamic>>[
       ..._turnConfig.toIceServerEntries(),
       ..._sessionExtraIceServers,
+    ];
+    if (custom.isNotEmpty) {
+      return TurnServerConfig.prioritizeIceServers(custom);
+    }
+    return TurnServerConfig.defaultTurnServers
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList();
+  }
+
+  Map<String, dynamic> _buildRtcConfig() {
+    final turnEntries = _effectiveTurnEntries();
+    final iceServers = <Map<String, dynamic>>[
+      ..._defaultStunServers,
+      ...turnEntries,
     ];
     return {
       'iceServers': iceServers,
       'sdpSemantics': 'unified-plan',
-      'iceCandidatePoolSize': 4,
+      'iceCandidatePoolSize': 6,
     };
   }
 
@@ -311,19 +331,13 @@ class WebRtcCallService extends ChangeNotifier {
         }
       }
 
-      // 2. Mở Camera & Micro thật
-      await _openLocalMedia();
-
-      // 3. Khởi động theo chế độ gọi
-      switch (mode) {
-        case CallMode.hostOnline:
-          await _startOnlineGroupRoom(
-            roomCode: SignalingCodeCodec.generateShortRoomCode(length: 6),
-            isHost: true,
-          );
-          break;
-
-        case CallMode.joinOnline:
+      // 2 & 3. Với chế độ Online, kết nối WebSocket SONG SONG với mở Camera/Micro để rút ngắn 1.5–3 giây lúc vào phòng
+      if (mode == CallMode.hostOnline || mode == CallMode.joinOnline) {
+        final String roomCode;
+        final bool isHost = mode == CallMode.hostOnline;
+        if (isHost) {
+          roomCode = SignalingCodeCodec.generateShortRoomCode(length: 6);
+        } else {
           final code =
               SignalingCodeCodec.extractShortRoomCode(targetRoomInput ?? '');
           if (code == null) {
@@ -333,7 +347,21 @@ class WebRtcCallService extends ChangeNotifier {
             );
             return;
           }
-          await _startOnlineGroupRoom(roomCode: code, isHost: false);
+          roomCode = code;
+        }
+        await _startOnlineGroupRoomParallel(
+          roomCode: roomCode,
+          isHost: isHost,
+        );
+        return;
+      }
+
+      // Các chế độ LAN / thử 1 máy
+      await _openLocalMedia();
+
+      switch (mode) {
+        case CallMode.hostOnline:
+        case CallMode.joinOnline:
           break;
 
         case CallMode.hostLan:
@@ -397,7 +425,9 @@ class WebRtcCallService extends ChangeNotifier {
     }
 
     localRenderer.srcObject = _localStream;
-    localRenderer.muted = true;
+    if (kIsWeb) {
+      localRenderer.muted = true;
+    }
     _bindLocalAudioTrackEvents();
 
     if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
@@ -410,11 +440,13 @@ class WebRtcCallService extends ChangeNotifier {
 
   // ===================== CHẾ ĐỘ NHÓM ONLINE (2–6 NGƯỜI • MÃ 6 KÝ TỰ + QR) =====================
 
-  Future<void> _startOnlineGroupRoom({
+  Future<void> _startOnlineGroupRoomParallel({
     required String roomCode,
     required bool isHost,
   }) async {
     _shortRoomCode = roomCode;
+    _localMediaReady = false;
+    _pendingEarlySignals.clear();
     _onlineSignaling = OnlineSignalingService();
     _myPeerId = _onlineSignaling!.clientId;
 
@@ -425,31 +457,70 @@ class WebRtcCallService extends ChangeNotifier {
           : 'Đang vào phòng nhóm $roomCode...',
     );
 
-    await _onlineSignaling!.connectRoom(roomCode);
-    _onlineMsgSub =
-        _onlineSignaling!.incomingMessages.listen(_handleOnlineSignal);
-
-    // Thông báo sự hiện diện vào phòng để mọi thành viên hiện tại tự bắt tay WebRTC Mesh
-    await _publishAnnounce();
-
-    if (isHost) {
-      _setState(
-        CallConnectionState.waitingForPeer,
-        'Phòng $roomCode đã sẵn sàng (tối đa $maxGroupParticipants người)! Chia sẻ mã hoặc QR cho mọi người.',
-      );
-    } else {
-      _setState(
-        CallConnectionState.waitingForPeer,
-        'Đã vào phòng $roomCode, đang kết nối với các thành viên...',
-      );
-    }
-
-    // Nhắc lại announce 1 lần sau 2.5s phòng trường hợp 2 người vào đúng cùng 1 giây
-    _announceRefreshTimer = Timer(const Duration(milliseconds: 2500), () {
-      if (!_isDisposed && _peers.isEmpty) {
-        _publishAnnounce().catchError((_) {});
+    // Lắng nghe tín hiệu ngay từ đầu; nếu tin đến lúc Camera đang khởi tạo sẽ lưu đệm và xử lý ngay khi Camera xong
+    _onlineMsgSub = _onlineSignaling!.incomingMessages.listen((msg) {
+      if (_localMediaReady) {
+        _handleOnlineSignal(msg);
+      } else {
+        _pendingEarlySignals.add(msg);
       }
     });
+
+    // Chạy SONG SONG: mở Camera/Micro + kết nối WebSocket MQTT (TURN ExpressTURN đã tích hợp sẵn 0ms)
+    await Future.wait<void>([
+      _openLocalMedia(),
+      _onlineSignaling!.connectRoom(roomCode),
+    ]);
+    if (_isDisposed) return;
+
+    _localMediaReady = true;
+
+    // Xử lý ngay mọi tín hiệu đã đến trong lúc Camera đang khởi tạo
+    if (_pendingEarlySignals.isNotEmpty) {
+      final buffered = List<Map<String, dynamic>>.from(_pendingEarlySignals);
+      _pendingEarlySignals.clear();
+      for (final msg in buffered) {
+        await _handleOnlineSignal(msg);
+      }
+    }
+
+    // Thông báo sự hiện diện vào phòng ngay lập tức
+    await _publishAnnounce();
+
+    if (_peers.isEmpty) {
+      if (isHost) {
+        _setState(
+          CallConnectionState.waitingForPeer,
+          'Phòng $roomCode đã sẵn sàng (tối đa $maxGroupParticipants người)! Chia sẻ mã hoặc QR cho mọi người.',
+        );
+      } else {
+        _setState(
+          CallConnectionState.waitingForPeer,
+          'Đã vào phòng $roomCode, đang tìm các thành viên...',
+        );
+      }
+    } else {
+      _syncGroupConnectionState();
+    }
+
+    // Dò lại nhanh đa chặng (450ms, 1.2s, 2.5s) để tránh lệch thời điểm giữa 2 broker MQTT
+    _cancelAnnounceRefreshTimers();
+    for (final delayMs in const [450, 1200, 2500]) {
+      _announceRefreshTimers.add(
+        Timer(Duration(milliseconds: delayMs), () {
+          if (!_isDisposed && _peers.isEmpty) {
+            _publishAnnounce().catchError((_) {});
+          }
+        }),
+      );
+    }
+  }
+
+  void _cancelAnnounceRefreshTimers() {
+    for (final t in _announceRefreshTimers) {
+      t.cancel();
+    }
+    _announceRefreshTimers.clear();
   }
 
   Future<void> _publishAnnounce({String? targetPeerId}) async {
@@ -461,7 +532,7 @@ class WebRtcCallService extends ChangeNotifier {
       'cam': _isCameraEnabled,
       'to': ?targetPeerId,
     };
-    final turnEntries = _turnConfig.toIceServerEntries();
+    final turnEntries = _effectiveTurnEntries();
     if (turnEntries.isNotEmpty) {
       payload['turnServers'] = turnEntries;
     }
@@ -525,7 +596,9 @@ class WebRtcCallService extends ChangeNotifier {
         event.track.enabled = true;
       }
       session.renderer.srcObject = session.remoteStream;
-      session.renderer.muted = !_isSpeakerOn;
+      if (kIsWeb) {
+        session.renderer.muted = !_isSpeakerOn;
+      }
       await ensureRemoteAudioPlaying();
       _syncGroupConnectionState();
     };
@@ -550,12 +623,15 @@ class WebRtcCallService extends ChangeNotifier {
           state == RTCIceConnectionState.RTCIceConnectionStateCompleted) {
         session.isConnected = true;
         session.iceFailed = false;
+        session.connectWatchdog?.cancel();
+        session.connectWatchdog = null;
         ensureRemoteAudioPlaying();
         _syncGroupConnectionState();
       } else if (state == RTCIceConnectionState.RTCIceConnectionStateFailed) {
         session.isConnected = false;
         session.iceFailed = true;
         _syncGroupConnectionState();
+        unawaited(_triggerPeerAutoRecovery(session));
       } else if (state == RTCIceConnectionState.RTCIceConnectionStateDisconnected) {
         _safeNotify();
       }
@@ -566,6 +642,8 @@ class WebRtcCallService extends ChangeNotifier {
       if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
         session.isConnected = true;
         session.iceFailed = false;
+        session.connectWatchdog?.cancel();
+        session.connectWatchdog = null;
         ensureRemoteAudioPlaying();
         _syncGroupConnectionState();
       } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed ||
@@ -573,6 +651,9 @@ class WebRtcCallService extends ChangeNotifier {
         session.isConnected = false;
         session.iceFailed = true;
         _syncGroupConnectionState();
+        if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
+          unawaited(_triggerPeerAutoRecovery(session));
+        }
       }
     };
 
@@ -585,8 +666,45 @@ class WebRtcCallService extends ChangeNotifier {
       };
     }
 
+    _schedulePeerWatchdog(session);
     _safeNotify();
     return session;
+  }
+
+  void _schedulePeerWatchdog(RemotePeerSession session) {
+    if (_mode != CallMode.hostOnline && _mode != CallMode.joinOnline) return;
+    session.connectWatchdog?.cancel();
+    session.connectWatchdog = Timer(const Duration(milliseconds: 3500), () {
+      if (_isDisposed || session.isDisposed || session.isConnected) return;
+      unawaited(_triggerPeerAutoRecovery(session));
+    });
+  }
+
+  Future<void> _triggerPeerAutoRecovery(RemotePeerSession session) async {
+    if (_isDisposed ||
+        session.isDisposed ||
+        session.isConnected ||
+        session.autoRetryCount >= 2) {
+      _syncGroupConnectionState();
+      return;
+    }
+    if (_mode != CallMode.hostOnline && _mode != CallMode.joinOnline) return;
+    session.autoRetryCount++;
+    try {
+      if (shouldInitiateOffer(_myPeerId, session.peerId)) {
+        await _sendOfferToPeer(session, isIceRestart: true);
+      } else {
+        await _onlineSignaling?.publish({
+          'type': 'need_offer',
+          'from': _myPeerId,
+          'to': session.peerId,
+          'name': _localDisplayName,
+        });
+      }
+      _schedulePeerWatchdog(session);
+    } catch (e) {
+      debugPrint('Auto recovery error for ${session.peerId}: $e');
+    }
   }
 
   void _bindPeerDataChannel(RemotePeerSession session, RTCDataChannel channel) {
@@ -648,7 +766,7 @@ class WebRtcCallService extends ChangeNotifier {
     // Chỉ gửi Trickle ICE sau khi đã phát Offer/Answer để tránh máy kia nhận ICE sớm hơn SDP
     if (!session.localDescriptionPublished) return;
 
-    session.iceBatchTimer ??= Timer(const Duration(milliseconds: 180), () async {
+    session.iceBatchTimer ??= Timer(const Duration(milliseconds: 30), () async {
       session.iceBatchTimer = null;
       await _flushOutgoingIceQueue(session);
     });
@@ -683,22 +801,14 @@ class WebRtcCallService extends ChangeNotifier {
     if (pc == null) return;
 
     session.localDescriptionPublished = false;
-    final iceDone = Completer<void>();
-    pc.onIceGatheringState = (RTCIceGatheringState state) {
-      if (state == RTCIceGatheringState.RTCIceGatheringStateComplete &&
-          !iceDone.isCompleted) {
-        iceDone.complete();
-      }
-    };
+    session.lastOfferSentAt = DateTime.now();
 
     final offer = await pc.createOffer(
       isIceRestart ? {'iceRestart': true} : <String, dynamic>{},
     );
     await pc.setLocalDescription(offer);
-    // Chờ ngắn 450ms để gom candidate nhanh, còn candidate 4G/STUN/TURN đến sau sẽ truyền ngay qua Trickle ICE
-    await iceDone.future
-        .timeout(const Duration(milliseconds: 450), onTimeout: () {});
 
+    // Gửi Offer ngay lập tức (0ms chờ) kết hợp Trickle ICE đẩy candidate mỗi 30ms
     final fullDesc = await pc.getLocalDescription() ?? offer;
     final payload = <String, dynamic>{
       'type': isIceRestart ? 'reoffer' : 'offer',
@@ -709,7 +819,7 @@ class WebRtcCallService extends ChangeNotifier {
       'mic': _isMicEnabled,
       'cam': _isCameraEnabled,
     };
-    final turnEntries = _turnConfig.toIceServerEntries();
+    final turnEntries = _effectiveTurnEntries();
     if (turnEntries.isNotEmpty) {
       payload['turnServers'] = turnEntries;
     }
@@ -749,6 +859,18 @@ class WebRtcCallService extends ChangeNotifier {
         final existing = _peers[fromId];
         if (existing != null && existing.peerConnection != null) {
           existing.displayName = peerName;
+          if (!existing.isConnected) {
+            if (shouldInitiateOffer(_myPeerId, fromId)) {
+              final sinceLastOffer = existing.lastOfferSentAt == null
+                  ? const Duration(seconds: 99)
+                  : DateTime.now().difference(existing.lastOfferSentAt!);
+              if (sinceLastOffer.inMilliseconds >= 1200) {
+                await _sendOfferToPeer(existing, isIceRestart: true);
+              }
+            } else if (toId == null) {
+              await _publishAnnounce(targetPeerId: fromId);
+            }
+          }
           _safeNotify();
           return;
         }
@@ -764,10 +886,26 @@ class WebRtcCallService extends ChangeNotifier {
           session.isCameraEnabled = msg['cam'] != false;
           await _sendOfferToPeer(session, isIceRestart: false);
         } else {
-          // Tôi có ID nhỏ hơn -> Phản hồi lại announce 1 lần để bên kia gửi Offer
+          // Tôi có ID nhỏ hơn -> Phản hồi lại announce để bên kia gửi Offer ngay
           if (toId == null) {
             await _publishAnnounce(targetPeerId: fromId);
           }
+        }
+        break;
+
+      case 'need_offer':
+        final existing = _peers[fromId];
+        if (existing != null &&
+            existing.peerConnection != null &&
+            shouldInitiateOffer(_myPeerId, fromId)) {
+          await _sendOfferToPeer(existing, isIceRestart: true);
+        } else if (shouldInitiateOffer(_myPeerId, fromId)) {
+          final session = await _getOrCreatePeerSession(
+            peerId: fromId,
+            peerName: msg['name']?.toString() ?? 'Thành viên',
+            isCaller: true,
+          );
+          await _sendOfferToPeer(session, isIceRestart: false);
         }
         break;
 
@@ -788,13 +926,6 @@ class WebRtcCallService extends ChangeNotifier {
         session.isCameraEnabled = msg['cam'] != false;
 
         final pc = session.peerConnection!;
-        final iceDone = Completer<void>();
-        pc.onIceGatheringState = (RTCIceGatheringState state) {
-          if (state == RTCIceGatheringState.RTCIceGatheringStateComplete &&
-              !iceDone.isCompleted) {
-            iceDone.complete();
-          }
-        };
 
         await pc.setRemoteDescription(
           RTCSessionDescription(msg['sdp'] as String, 'offer'),
@@ -805,11 +936,10 @@ class WebRtcCallService extends ChangeNotifier {
         session.localDescriptionPublished = false;
         final answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
-        await iceDone.future
-            .timeout(const Duration(milliseconds: 450), onTimeout: () {});
 
+        // Gửi Answer ngay lập tức (0ms chờ) kết hợp Trickle ICE
         final fullDesc = await pc.getLocalDescription() ?? answer;
-        await _onlineSignaling?.publish({
+        final answerPayload = <String, dynamic>{
           'type': 'answer',
           'from': _myPeerId,
           'to': fromId,
@@ -817,7 +947,12 @@ class WebRtcCallService extends ChangeNotifier {
           'name': _localDisplayName,
           'mic': _isMicEnabled,
           'cam': _isCameraEnabled,
-        });
+        };
+        final turnEntries = _effectiveTurnEntries();
+        if (turnEntries.isNotEmpty) {
+          answerPayload['turnServers'] = turnEntries;
+        }
+        await _onlineSignaling?.publish(answerPayload);
         session.localDescriptionPublished = true;
         await _flushOutgoingIceQueue(session);
         _syncGroupConnectionState();
@@ -951,16 +1086,34 @@ class WebRtcCallService extends ChangeNotifier {
     }
   }
 
-  /// Khôi phục đường truyền với mọi thành viên khi mạng chập chờn (ICE Restart)
+  /// Khôi phục đường truyền với mọi thành viên khi mạng chập chờn (ICE Restart & WebSocket Reconnect)
   Future<void> reconnectCall() async {
     if (_mode != CallMode.hostOnline && _mode != CallMode.joinOnline) return;
     _setState(
       CallConnectionState.connecting,
-      'Đang làm mới đường truyền (ICE Restart)...',
+      'Đang kết nối lại kênh tín hiệu & đường truyền...',
     );
     try {
+      final roomCode = _shortRoomCode;
+      if (_onlineSignaling == null && roomCode != null) {
+        _onlineSignaling = OnlineSignalingService();
+        _myPeerId = _onlineSignaling!.clientId;
+      }
+      if (_onlineSignaling != null) {
+        _onlineMsgSub ??=
+            _onlineSignaling!.incomingMessages.listen(_handleOnlineSignal);
+        if (!_onlineSignaling!.hasReadyBroker) {
+          if (roomCode != null) {
+            await _onlineSignaling!.connectRoom(roomCode);
+          } else {
+            await _onlineSignaling!.ensureConnected();
+          }
+        }
+      }
+
       if (_peers.isEmpty) {
         await _publishAnnounce();
+        _syncGroupConnectionState();
       } else {
         for (final session in _peers.values) {
           await _sendOfferToPeer(session, isIceRestart: true);
@@ -977,7 +1130,7 @@ class WebRtcCallService extends ChangeNotifier {
     if (_statsTimer != null || _mode == CallMode.selfPreview) return;
     _pollConnectionStats();
     _statsTimer = Timer.periodic(
-      const Duration(seconds: 3),
+      const Duration(milliseconds: 1500),
       (_) => _pollConnectionStats(),
     );
   }
@@ -1284,9 +1437,11 @@ class WebRtcCallService extends ChangeNotifier {
   Future<bool> ensureRemoteAudioPlaying() async {
     if (_isDisposed) return true;
     WebAudioHelper.registerLocalTextureId(localRenderer.textureId);
-    for (final peer in _peers.values) {
-      if (!peer.isDisposed) {
-        peer.renderer.muted = !_isSpeakerOn;
+    if (kIsWeb) {
+      for (final peer in _peers.values) {
+        if (!peer.isDisposed) {
+          peer.renderer.muted = !_isSpeakerOn;
+        }
       }
     }
     if (!kIsWeb) {
@@ -1346,9 +1501,11 @@ class WebRtcCallService extends ChangeNotifier {
 
   Future<void> toggleSpeaker() async {
     _isSpeakerOn = !_isSpeakerOn;
-    for (final peer in _peers.values) {
-      if (!peer.isDisposed) {
-        peer.renderer.muted = !_isSpeakerOn;
+    if (kIsWeb) {
+      for (final peer in _peers.values) {
+        if (!peer.isDisposed) {
+          peer.renderer.muted = !_isSpeakerOn;
+        }
       }
     }
     if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
@@ -1441,8 +1598,9 @@ class WebRtcCallService extends ChangeNotifier {
   Future<void> _cleanupResources() async {
     _statsTimer?.cancel();
     _statsTimer = null;
-    _announceRefreshTimer?.cancel();
-    _announceRefreshTimer = null;
+    _cancelAnnounceRefreshTimers();
+    _pendingEarlySignals.clear();
+    _localMediaReady = false;
 
     await _onlineMsgSub?.cancel();
     _onlineMsgSub = null;

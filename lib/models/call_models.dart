@@ -62,6 +62,20 @@ enum VideoQualityPreset {
 
 /// Cấu hình máy chủ TURN chuyển tiếp (dùng khi 2 mạng khác nhau có tường lửa/NAT chặn P2P)
 class TurnServerConfig {
+  /// Máy chủ TURN ExpressTURN mặc định (đã kiểm chứng cấp phát relay 0x0103 thành công trên cả UDP & TCP 3478)
+  static const List<Map<String, dynamic>> defaultTurnServers = [
+    {
+      'urls': 'turn:free.expressturn.com:3478?transport=udp',
+      'username': '000000002112421874',
+      'credential': 'qk4NkQoSoSpv6kvnS27lkO0yQj0=',
+    },
+    {
+      'urls': 'turn:free.expressturn.com:3478?transport=tcp',
+      'username': '000000002112421874',
+      'credential': 'qk4NkQoSoSpv6kvnS27lkO0yQj0=',
+    },
+  ];
+
   final String turnUrl;
   final String username;
   final String credential;
@@ -96,7 +110,57 @@ class TurnServerConfig {
         'credential': credential.trim(),
       });
     }
-    return list;
+    return prioritizeIceServers(list);
+  }
+
+  /// Ưu tiên TURNS (TLS cổng 443) và cổng 3478 lên trước.
+  /// Nếu đã có máy chủ TURN cổng 443/3478, tự động loại bỏ các dòng cổng 80
+  /// để tránh mất thời gian đụng Squid Proxy / firewall chặn cổng 80.
+  static List<Map<String, dynamic>> prioritizeIceServers(
+    List<Map<String, dynamic>> servers,
+  ) {
+    if (servers.length <= 1) return servers;
+
+    final hasFastNonPort80Turn = servers.any((entry) {
+      final raw = entry['urls']?.toString().toLowerCase() ?? '';
+      return (raw.startsWith('turn:') || raw.startsWith('turns:')) &&
+          (raw.contains(':443') || raw.contains(':3478'));
+    });
+
+    final filtered = hasFastNonPort80Turn
+        ? servers.where((entry) {
+            final raw = entry['urls']?.toString().toLowerCase() ?? '';
+            return !raw.contains(':80');
+          }).toList()
+        : List<Map<String, dynamic>>.from(servers);
+
+    int score(Map<String, dynamic> entry) {
+      final raw = entry['urls']?.toString().toLowerCase() ?? '';
+      if (raw.startsWith('turns:') && raw.contains(':443')) return 0;
+      if (raw.startsWith('turn:') && raw.contains(':443')) return 1;
+      if (raw.startsWith('turn:') && raw.contains(':3478')) return 2;
+      if (raw.startsWith('turns:')) return 3;
+      if (raw.startsWith('turn:') && !raw.contains(':80')) return 4;
+      if (raw.startsWith('stun:') && !raw.contains(':80')) return 5;
+      if (raw.contains(':80')) return 9;
+      return 6;
+    }
+
+    final indexed = filtered.asMap().entries.toList()
+      ..sort((a, b) {
+        final cmp = score(a.value).compareTo(score(b.value));
+        return cmp != 0 ? cmp : a.key.compareTo(b.key);
+      });
+    return indexed.map((e) => e.value).toList();
+  }
+
+  /// Trả về danh sách TURN mặc định ngay lập tức (0ms, không cần gọi HTTP API)
+  static Future<List<Map<String, dynamic>>> fetchDefaultTurnServers({
+    bool forceRefresh = false,
+  }) async {
+    return defaultTurnServers
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList();
   }
 
   String toJsonString() => jsonEncode({
@@ -156,7 +220,7 @@ class TurnServerConfig {
     if (servers.isEmpty) {
       throw const FormatException('Không tìm thấy máy chủ TURN nào trong API.');
     }
-    return servers;
+    return prioritizeIceServers(servers);
   }
 }
 
