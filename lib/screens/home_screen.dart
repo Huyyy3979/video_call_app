@@ -50,24 +50,29 @@ class _HomeScreenState extends State<HomeScreen> {
     final saved = TurnServerConfig.fromJsonString(
       WebAudioHelper.loadStorage(_turnStorageKey),
     );
-    if (!saved.hasCustomTurn) return;
-    if (mounted) {
-      setState(() => _turnConfig = saved);
+    // Tự động bỏ qua cache Metered cũ bị lỗi 400 nếu từng lưu trước đây
+    if (saved.meteredApiUrl.contains('khongbatsong.metered.live')) {
+      WebAudioHelper.saveStorage(_turnStorageKey, '');
+      return;
     }
-    // Nếu có lưu link API Metered.ca, âm thầm làm mới credentials để không bao giờ hết hạn
-    if (saved.meteredApiUrl.trim().isNotEmpty) {
-      try {
-        final fresh = await TurnServerConfig.fetchFromApiUrl(
-          saved.meteredApiUrl,
-        );
-        if (!mounted) return;
-        _saveTurnConfig(
-          TurnServerConfig(
-            meteredApiUrl: saved.meteredApiUrl.trim(),
-            extraIceServers: fresh,
-          ),
-        );
-      } catch (_) {}
+    if (saved.hasCustomTurn) {
+      if (mounted) {
+        setState(() => _turnConfig = saved);
+      }
+      if (saved.meteredApiUrl.trim().isNotEmpty) {
+        try {
+          final fresh = await TurnServerConfig.fetchFromApiUrl(
+            saved.meteredApiUrl,
+          );
+          if (!mounted) return;
+          _saveTurnConfig(
+            TurnServerConfig(
+              meteredApiUrl: saved.meteredApiUrl.trim(),
+              extraIceServers: fresh,
+            ),
+          );
+        } catch (_) {}
+      }
     }
   }
 
@@ -168,7 +173,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     Text(
-                      'Mặc định app đã dùng 5 STUN server (Google, Cloudflare, Metered) + Trickle ICE nên 2 Wi-Fi gia đình cách nhau 20km vẫn gọi thẳng P2P rất mượt.\n\nChỉ cần thêm TURN bên dưới nếu 1 trong 2 máy ở mạng tường lửa chặt (trường học / 4G). Chủ phòng cài 1 bên là máy kia tự nhận luôn!',
+                      'Mặc định app dùng STUN Google & Cloudflare + Trickle ICE tức thì nên 2 Wi-Fi gia đình gọi thẳng P2P trong <1 giây.\n\nVới Wi-Fi trường học (Symmetric NAT / Proxy) hoặc gọi 4G, hãy dán link API TURN miễn phí (Metered.ca — 20GB/tháng) bên dưới. Chủ phòng cài 1 lần trên máy là tự lưu và chia sẻ cho mọi điện thoại quét QR!',
                       style: TextStyle(
                         fontSize: 12.5,
                         color: Colors.grey.shade700,
@@ -304,7 +309,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       Navigator.pop(dialogContext);
                       ScaffoldMessenger.of(this.context).showSnackBar(
                         const SnackBar(
-                          content: Text('Đã quay về chế độ mặc định (5 STUN).'),
+                          content: Text('Đã quay về chế độ mặc định (STUN).'),
                         ),
                       );
                     },

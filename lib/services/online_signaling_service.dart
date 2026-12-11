@@ -204,6 +204,7 @@ class _MqttBrokerConnection {
   final List<int> _rxBuffer = [];
 
   bool _isSubscribed = false;
+  bool _isConnecting = false;
   bool _isClosed = false;
 
   _MqttBrokerConnection({
@@ -216,12 +217,20 @@ class _MqttBrokerConnection {
 
   bool get isReady => _isSubscribed && !_isClosed && _channel != null;
 
-  Future<void> connect() async {
-    if (_isClosed) return;
-    await _closeSocketOnly();
-    if (_isClosed) return;
+  void reconnectNow() {
+    if (_isClosed || isReady || _isConnecting) return;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    unawaited(connect());
+  }
 
+  Future<void> connect() async {
+    if (_isClosed || _isConnecting) return;
+    _isConnecting = true;
     try {
+      await _closeSocketOnly();
+      if (_isClosed) return;
+
       final channel = WebSocketChannel.connect(
         Uri.parse(url),
         protocols: const ['mqtt'],
@@ -245,10 +254,17 @@ class _MqttBrokerConnection {
       );
 
       final uniqueId = '${clientPrefix}_${OnlineSignalingService.randomId(5)}';
-      channel.sink.add(MqttPacketCodec.encodeConnect(clientId: uniqueId));
+      channel.sink.add(
+        MqttPacketCodec.encodeConnect(
+          clientId: uniqueId,
+          keepAliveSeconds: 30,
+        ),
+      );
     } catch (e) {
       debugPrint('MQTT WS connect failed ($url): $e');
       _handleDisconnect();
+    } finally {
+      _isConnecting = false;
     }
   }
 
@@ -271,7 +287,7 @@ class _MqttBrokerConnection {
               MqttPacketCodec.encodeSubscribe(packetId: 1, topic: topic),
             );
             _pingTimer?.cancel();
-            _pingTimer = Timer.periodic(const Duration(seconds: 25), (_) {
+            _pingTimer = Timer.periodic(const Duration(seconds: 15), (_) {
               if (!_isClosed && _channel != null) {
                 try {
                   _channel!.sink.add(MqttPacketCodec.encodePingReq());
@@ -319,7 +335,7 @@ class _MqttBrokerConnection {
     if (_isClosed) return;
 
     _reconnectTimer?.cancel();
-    _reconnectTimer = Timer(const Duration(seconds: 2), () {
+    _reconnectTimer = Timer(const Duration(seconds: 1), () {
       if (!_isClosed) {
         connect();
       }
@@ -327,6 +343,7 @@ class _MqttBrokerConnection {
   }
 
   Future<void> _closeSocketOnly() async {
+    final wasSubscribed = _isSubscribed;
     _isSubscribed = false;
     _pingTimer?.cancel();
     _pingTimer = null;
@@ -335,7 +352,7 @@ class _MqttBrokerConnection {
     final ch = _channel;
     _channel = null;
     if (ch != null) {
-      if (_isSubscribed) {
+      if (wasSubscribed) {
         try {
           ch.sink.add(MqttPacketCodec.encodeDisconnect());
         } catch (_) {}
@@ -379,6 +396,7 @@ class OnlineSignalingService {
   final Set<String> _deliveredMessageIds = {};
   final List<_MqttBrokerConnection> _brokers = [];
 
+  String? _roomCode;
   String? _topic;
   String? _lastAnnounceWireMessage;
   bool _isDisposed = false;
@@ -389,6 +407,7 @@ class OnlineSignalingService {
   Stream<Map<String, dynamic>> get incomingMessages =>
       _incomingController.stream;
   String get clientId => _clientId;
+  bool get hasReadyBroker => _brokers.any((b) => b.isReady);
 
   static String mqttTopicForRoom(String roomCode) =>
       'hutech/vc/r/${roomCode.trim().toUpperCase()}';
@@ -399,6 +418,7 @@ class OnlineSignalingService {
     await disconnect();
     if (_isDisposed) return;
 
+    _roomCode = roomCode;
     final topic = mqttTopicForRoom(roomCode);
     _topic = topic;
 
@@ -435,20 +455,41 @@ class OnlineSignalingService {
     }
   }
 
+  /// Đảm bảo ít nhất 1 kênh WebSocket đang sẵn sàng; chủ động kết nối lại ngay nếu đang ngắt
+  Future<void> ensureConnected({
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    if (_isDisposed) return;
+    if (hasReadyBroker) return;
+
+    if (_brokers.isEmpty) {
+      final code = _roomCode;
+      if (code == null) {
+        throw StateError('Chưa kết nối phòng tín hiệu.');
+      }
+      await connectRoom(code);
+      return;
+    }
+
+    for (final broker in _brokers) {
+      broker.reconnectNow();
+    }
+
+    final deadline = DateTime.now().add(timeout);
+    while (!_isDisposed && !hasReadyBroker && DateTime.now().isBefore(deadline)) {
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+    }
+  }
+
   /// Gửi bản tin tín hiệu JSON tới tất cả thành viên trong phòng qua WebSocket (không giới hạn 429)
   Future<void> publish(Map<String, dynamic> payload) async {
     if (_topic == null) {
       throw StateError('Chưa kết nối phòng tín hiệu.');
     }
 
-    // Nếu mạng vừa chập chờn tạm thời, đợi tối đa 3 giây cho WebSocket tự nối lại
-    if (!_brokers.any((b) => b.isReady)) {
-      final deadline = DateTime.now().add(const Duration(seconds: 3));
-      while (!_isDisposed &&
-          !_brokers.any((b) => b.isReady) &&
-          DateTime.now().isBefore(deadline)) {
-        await Future<void>.delayed(const Duration(milliseconds: 120));
-      }
+    // Nếu mạng vừa chập chờn tạm thời, chủ động kết nối lại WebSocket ngay thay vì chỉ chờ thụ động
+    if (!hasReadyBroker) {
+      await ensureConnected(timeout: const Duration(seconds: 6));
     }
 
     final encoded = base64Url.encode(utf8.encode(jsonEncode(payload)));
@@ -545,6 +586,7 @@ class OnlineSignalingService {
     for (final broker in oldBrokers) {
       await broker.dispose();
     }
+    _roomCode = null;
     _topic = null;
     _lastAnnounceWireMessage = null;
     _chunkBuffers.clear();

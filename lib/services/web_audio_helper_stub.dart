@@ -1,4 +1,6 @@
-/// Bản stub trên Android / VM test (không cần mở khóa Autoplay trình duyệt)
+import 'dart:io';
+
+/// Bản lưu cục bộ trên Android / VM (không cần mở khóa Autoplay trình duyệt)
 class WebAudioHelper {
   static void registerLocalTextureId(int? textureId) {}
 
@@ -8,7 +10,29 @@ class WebAudioHelper {
 
   static bool hasBlockedRemoteAudio() => false;
 
-  static void saveStorage(String key, String value) {}
+  static File _storageFile(String key) {
+    final safeKey = key.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+    return File('${Directory.systemTemp.path}${Platform.pathSeparator}$safeKey.dat');
+  }
 
-  static String loadStorage(String key) => '';
+  static void saveStorage(String key, String value) {
+    try {
+      final file = _storageFile(key);
+      if (value.isEmpty) {
+        if (file.existsSync()) file.deleteSync();
+      } else {
+        file.writeAsStringSync(value, flush: true);
+      }
+    } catch (_) {}
+  }
+
+  static String loadStorage(String key) {
+    try {
+      final file = _storageFile(key);
+      if (file.existsSync()) {
+        return file.readAsStringSync();
+      }
+    } catch (_) {}
+    return '';
+  }
 }
